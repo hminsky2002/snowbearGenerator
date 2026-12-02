@@ -42,7 +42,7 @@ if IMAGE_PROVIDER not in {"openai", "gemini"}:
 if IMAGE_PROVIDER == "gemini":
     DEFAULT_IMAGE_MODEL = os.getenv("GEMINI_IMAGE_MODEL", "gemini-3-pro-image")
 else:
-    DEFAULT_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "chatgpt-image-latest")
+    DEFAULT_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-sunburst")
 GEMINI_ASPECT_RATIO = os.getenv("GEMINI_ASPECT_RATIO", "1:1")
 # The text model only verifies images, writes a short blurb and scripts the GIF
 # motion, so a mini model at low reasoning effort is plenty and far cheaper.
@@ -991,7 +991,8 @@ def edit_image(
         quality=quality,
         output_format=output_format,
         **({"output_compression": DEFAULT_OUTPUT_COMPRESSION} if output_format != "png" else {}),
-        input_fidelity=input_fidelity,
+        # Only the gpt-image-1 family takes input_fidelity; gpt-image-2 and later reject it.
+        **({"input_fidelity": input_fidelity} if image_model.startswith(("gpt-image-1", "chatgpt-image")) else {}),
     )
     if not result.data or not result.data[0].b64_json:
         raise RuntimeError("No image data returned from OpenAI")
