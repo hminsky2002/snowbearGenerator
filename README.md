@@ -25,6 +25,27 @@ The following environment variables are required:
 - GOOGLE_SEARCH_API_KEY (for the google custom search API, icebear-selfgen-image.py)
 - GOOGLE_SEARCH_ENGINE_ID (for the google custom search API, icebear-selfgen-image.py)
 
+# ANIMATED GIF WITH GOOGLE VEO
+
+`--gif` normally animates the bear by having the OpenAI image model redraw him into a few
+keyframes. With `--gif-engine veo` (or `ICEBEAR_GIF_ENGINE=veo` in `.env`), Google Veo animates
+the finished still into a short video instead; ffmpeg crops it and turns it into the GIF, and
+the MP4 is attached to the email too.
+
+Veo runs on Vertex AI (the Gemini API's Veo previews were shut down in October 2026), so it needs:
+- `VEO_VERTEX_PROJECT` (or `GEMINI_VERTEX_PROJECT`): a Google Cloud project with Vertex AI enabled
+- `gcloud auth application-default login` on the machine that runs the script
+- ffmpeg (`brew install ffmpeg`)
+
+Optional: `VEO_MODEL` (default `veo-3.1-fast-generate-001`; `veo-3.1-generate-001` is better
+and costs more), `VEO_SECONDS` (4, 6 or 8; billed per second), `VEO_LOOP=0` to not ask Veo
+to end on the starting frame, `VEO_GIF_WIDTH`, `VEO_GIF_FPS`.
+
+To try it on an image you already have, without searching or sending email:
+```
+python icebear-gen-image-assisted.py --env .env --gif-engine veo --animate-only media/pid-123/some-bear.jpg
+```
+
 # RUNNING LOCALLY
 
 to run the script locally, you can use the following command:

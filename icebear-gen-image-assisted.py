@@ -67,6 +67,26 @@ GIF_MOTION_THRESHOLD = int(os.getenv("ICEBEAR_GIF_MOTION_THRESHOLD", "60"))
 # Exit status when --gif was asked for but only the still was sent.
 EXIT_GIF_FAILED = 3
 
+# How the GIF is animated: "openai" redraws the bear into a few keyframes with the
+# image model; "veo" has Google Veo (on Vertex AI) animate the still into a video,
+# which ffmpeg turns into the GIF. Veo uses VEO_VERTEX_PROJECT, else
+# GEMINI_VERTEX_PROJECT, with Application Default Credentials.
+GIF_ENGINE = os.getenv("ICEBEAR_GIF_ENGINE", "openai").strip().lower()
+# The Gemini API's Veo previews were shut down in October 2026; the GA models are
+# on Vertex AI: veo-3.1-generate-001 (best) and veo-3.1-fast-generate-001 (cheaper).
+VEO_MODEL = os.getenv("VEO_MODEL", "veo-3.1-fast-generate-001")
+VEO_LOCATION = os.getenv("VEO_LOCATION", "us-central1")
+# Veo 3.1 makes 4, 6 or 8 second clips, billed per second of output.
+VEO_SECONDS = int(os.getenv("VEO_SECONDS", "4"))
+VEO_RESOLUTION = os.getenv("VEO_RESOLUTION", "720p")
+# Give Veo the still as the last frame too, so the clip ends where it started and
+# the GIF loops without a jump. Set to 0 if a model rejects lastFrame.
+VEO_LOOP = os.getenv("VEO_LOOP", "1") not in {"0", "false", "no"}
+VEO_TIMEOUT_SECONDS = int(os.getenv("VEO_TIMEOUT_SECONDS", "900"))
+VEO_GIF_FPS = int(os.getenv("VEO_GIF_FPS", "12"))
+# A Veo GIF has many more frames than the keyframe GIF, so it is kept smaller.
+VEO_GIF_WIDTH = int(os.getenv("VEO_GIF_WIDTH", "512"))
+
 MEDIA_ROOT = Path("./media")
 MEDIA_DIR = MEDIA_ROOT / f"pid-{os.getpid()}"
 SEARCH_IMAGES_DIR = MEDIA_DIR / "search_images"
@@ -206,7 +226,21 @@ def parse_args() -> argparse.Namespace:
         "--gif-seconds",
         type=float,
         default=DEFAULT_GIF_SECONDS,
-        help=f"GIF length in seconds (default: {DEFAULT_GIF_SECONDS:g})",
+        help=f"GIF length in seconds (default: {DEFAULT_GIF_SECONDS:g}; "
+        f"the veo engine uses VEO_SECONDS={VEO_SECONDS} instead)",
+    )
+    parser.add_argument(
+        "--gif-engine",
+        choices=["openai", "veo"],
+        default=GIF_ENGINE,
+        help=f"How to animate the GIF: openai keyframes or Google Veo video "
+        f"(default: ICEBEAR_GIF_ENGINE={GIF_ENGINE})",
+    )
+    parser.add_argument(
+        "--animate-only",
+        type=str,
+        metavar="IMAGE",
+        help="Only animate this existing image into a GIF (no artwork search, edit or email)",
     )
     return parser.parse_args()
 
@@ -1343,13 +1377,180 @@ def generate_gif(
     still_path: Path,
 ) -> Path:
     gif_path = still_path.with_suffix(".gif")
-    motion = describe_bear_motion(client, args.text_model, artwork, still_path, args.gif_seconds)
+    seconds = VEO_SECONDS if args.gif_engine == "veo" else args.gif_seconds
+    motion = describe_bear_motion(client, args.text_model, artwork, still_path, seconds)
     print(f"Bear motion: {motion}")
 
-    generate_gif_from_frames(
-        client, args.image_model, still_path, gif_path, motion, args.gif_seconds
-    )
+    if args.gif_engine == "veo":
+        generate_gif_with_veo(still_path, gif_path, motion)
+    else:
+        generate_gif_from_frames(
+            client, args.image_model, still_path, gif_path, motion, args.gif_seconds
+        )
     print(f"Saved animated GIF to: {gif_path}")
+    return gif_path
+
+
+class VeoError(RuntimeError):
+    pass
+
+
+def _veo_target(method: str) -> tuple[str, dict[str, str]]:
+    project = os.getenv("VEO_VERTEX_PROJECT") or os.getenv("GEMINI_VERTEX_PROJECT")
+    if not project:
+        raise VeoError(
+            "--gif-engine veo needs VEO_VERTEX_PROJECT (or GEMINI_VERTEX_PROJECT): a Google "
+            "Cloud project with Vertex AI enabled, used with Application Default Credentials"
+        )
+    host = f"{VEO_LOCATION}-aiplatform.googleapis.com"
+    url = (
+        f"https://{host}/v1/projects/{project}/locations/{VEO_LOCATION}"
+        f"/publishers/google/models/{VEO_MODEL}:{method}"
+    )
+    return url, {"Authorization": f"Bearer {_gcloud_access_token()}", "x-goog-user-project": project}
+
+
+def _veo_image(image: Image.Image) -> dict[str, str]:
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return {"bytesBase64Encoded": base64.b64encode(buffer.getvalue()).decode("ascii"), "mimeType": "image/png"}
+
+
+def _pad_to_aspect(image: Image.Image, aspect: float) -> Image.Image:
+    """Center the image on a black canvas of the given width/height ratio."""
+    width, height = image.size
+    if width / height < aspect:
+        canvas = Image.new("RGB", (round(height * aspect), height))
+    else:
+        canvas = Image.new("RGB", (width, round(width / aspect)))
+    canvas.paste(image, ((canvas.width - width) // 2, (canvas.height - height) // 2))
+    return canvas
+
+
+def veo_animate(still: Image.Image, prompt: str, aspect_ratio: str, loop: bool) -> bytes:
+    """Animate a still with Veo on Vertex AI and return the MP4 bytes."""
+    instance: dict[str, Any] = {"prompt": prompt, "image": _veo_image(still)}
+    if loop:
+        instance["lastFrame"] = _veo_image(still)
+    body = {
+        "instances": [instance],
+        "parameters": {
+            "aspectRatio": aspect_ratio,
+            "durationSeconds": VEO_SECONDS,
+            "resolution": VEO_RESOLUTION,
+            "sampleCount": 1,
+            # The GIF has no sound, and Veo charges less for silent video.
+            "generateAudio": False,
+            "negativePrompt": (
+                "camera movement, zoom, pan, morphing, melting, photorealism, 3D render, "
+                "text, captions, watermark, extra bears"
+            ),
+        },
+    }
+
+    url, headers = _veo_target("predictLongRunning")
+    for wait in (15, 45, 90, None):
+        response = requests.post(url, headers=headers, json=body, timeout=120)
+        if response.status_code not in (429, 500, 503) or wait is None:
+            break
+        print(f"Veo returned HTTP {response.status_code}; retrying in {wait}s")
+        time.sleep(wait)
+    if response.status_code != 200:
+        raise VeoError(f"HTTP {response.status_code}: {response.text[:500]}")
+    operation_name = response.json()["name"]
+    print(f"Veo job started ({VEO_MODEL}, {VEO_SECONDS}s): {operation_name}")
+
+    deadline = time.monotonic() + VEO_TIMEOUT_SECONDS
+    while True:
+        time.sleep(15)
+        url, headers = _veo_target("fetchPredictOperation")
+        response = requests.post(url, headers=headers, json={"operationName": operation_name}, timeout=120)
+        if response.status_code in (429, 500, 503):
+            print(f"Veo poll returned HTTP {response.status_code}; still waiting")
+            continue
+        if response.status_code != 200:
+            raise VeoError(f"poll HTTP {response.status_code}: {response.text[:500]}")
+        operation = response.json()
+        if operation.get("done"):
+            break
+        if time.monotonic() > deadline:
+            raise VeoError(f"no video after {VEO_TIMEOUT_SECONDS}s: {operation_name}")
+        print("Veo is still rendering...")
+
+    if "error" in operation:
+        raise VeoError(f"job failed: {operation['error']}")
+    result = operation.get("response") or {}
+    for video in result.get("videos") or []:
+        if video.get("bytesBase64Encoded"):
+            return base64.b64decode(video["bytesBase64Encoded"])
+    raise VeoError(
+        f"no video returned (filtered={result.get('raiMediaFilteredCount')}, "
+        f"reasons={result.get('raiMediaFilteredReasons')})"
+    )
+
+
+def _ffmpeg() -> str:
+    # cron runs with a short PATH, so also look in the usual install locations.
+    candidates = [
+        os.getenv("FFMPEG_PATH"),
+        shutil.which("ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ]
+    ffmpeg = next((c for c in candidates if c and Path(c).exists()), None)
+    if not ffmpeg:
+        raise RuntimeError("--gif-engine veo needs ffmpeg (brew install ffmpeg); FFMPEG_PATH overrides")
+    return ffmpeg
+
+
+def generate_gif_with_veo(still_path: Path, gif_path: Path, motion: str) -> Path:
+    """Animate the still with Veo, then crop the clip back to the still's shape and make a GIF.
+
+    Veo only makes 16:9 or 9:16 video, so the still goes in centered on black bars,
+    and the bars are cropped off the result. The cropped MP4 is kept next to the GIF.
+    """
+    with Image.open(still_path) as image:
+        still = normalize_for_jpeg(image).copy()
+    ratio = still.width / still.height
+    aspect_ratio, aspect = ("16:9", 16 / 9) if ratio >= 1 else ("9:16", 9 / 16)
+
+    prompt = f"""Animate this exact image. {motion}
+
+The cartoon polar bear is Ice Bear from "We Bare Bears": keep him exactly as drawn, with the
+same face, proportions, line work and flat colors, and keep his movements small and stoic.
+Keep the artwork's style, colors, texture and composition unchanged; it stays a moving
+picture of the same artwork, not a new scene. The camera does not move. The black bars at
+the sides stay black."""
+
+    padded = _pad_to_aspect(still, aspect)
+    try:
+        video = veo_animate(padded, prompt, aspect_ratio, loop=VEO_LOOP)
+    except VeoError as e:
+        if not VEO_LOOP or "lastFrame" not in str(e):
+            raise
+        print(f"Veo rejected the last frame; animating without a loop: {e}")
+        video = veo_animate(padded, prompt, aspect_ratio, loop=False)
+
+    raw_path = gif_path.with_name(gif_path.stem + "-veo-raw.mp4")
+    raw_path.write_bytes(video)
+    mp4_path = gif_path.with_suffix(".mp4")
+    ffmpeg = _ffmpeg()
+    # Center crop back to the still's width/height ratio, removing the bars.
+    crop = f"crop='min(iw,ih*{ratio:.6f})':'min(ih,iw/{ratio:.6f})'"
+    subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", str(raw_path), "-vf", f"{crop},scale=trunc(iw/2)*2:trunc(ih/2)*2",
+         "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(mp4_path)],
+        check=True,
+    )
+    subprocess.run(
+        [ffmpeg, "-y", "-loglevel", "error", "-i", str(mp4_path), "-vf",
+         f"fps={VEO_GIF_FPS},scale={VEO_GIF_WIDTH}:-1:flags=lanczos,split[a][b];"
+         "[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4",
+         "-loop", "0", str(gif_path)],
+        check=True,
+    )
+    print(f"Saved Veo video to: {mp4_path}")
     return gif_path
 
 
@@ -1420,6 +1621,10 @@ def send_mailgun_email(
 
     if gif_path and gif_path.exists():
         files.append(("inline", (gif_path.name, gif_path.open("rb"))))
+        # The veo engine also leaves a sharper MP4 beside the GIF.
+        video_path = gif_path.with_suffix(".mp4")
+        if video_path.exists():
+            files.append(("attachment", (video_path.name, video_path.open("rb"))))
 
     if original_reference_path and original_reference_path.exists():
         files.append(("inline", (original_reference_path.name, original_reference_path.open("rb"))))
@@ -1446,9 +1651,22 @@ def main() -> int:
     ensure_dirs()
 
     today = datetime.today()
+    client = create_openai_client()
+
+    if args.animate_only:
+        # Animate an existing image (e.g. an earlier day's bear) without emailing it.
+        source = Path(args.animate_only)
+        still_path = MEDIA_DIR / source.name
+        shutil.copyfile(source, still_path)
+        artwork = (
+            Artwork.from_dict(json.loads(args.artwork))
+            if args.artwork
+            else Artwork(title="an unknown artwork", artist="an unknown artist")
+        )
+        generate_gif(client, args, artwork, still_path)
+        return 0
 
     artworks = load_artworks()
-    client = create_openai_client()
 
     artwork: Artwork | None = None
     source_images: list[Path] | None = None
