@@ -961,6 +961,9 @@ Remember, make the polar bear's appearance very very closely inspired by Ice Bea
 do not deviate except as to add clothing or pose, but the rendering should closely adhere to your impressions of Ice Bear
 as seen from the cartoon. Preserving and following the Ice Bear cartoon style is essential.
 
+You should preserve some element of the 2D black and white style of the bear, so it stands out a little from the artwork
+    and is more clearly a cartoon inspired by Ice Bear.
+
     """)
 
 
